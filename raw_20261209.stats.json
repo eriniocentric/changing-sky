@@ -1,0 +1,1 @@
+{"night": "20261209", "cells_queried": 118, "cells_with_alerts": 48, "cells_failed": 0, "objects": 11830, "objects_with_later_alert": 0, "seconds": 675, "truncated": false, "fink_objects": 16463, "fink_alerts": 31297, "fink_sso": 3008, "fink_visits": 17, "coverage_vs_fink_objects": 0.7186, "captured_utc": "2026-12-10T05:21:27Z"}
