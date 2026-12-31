@@ -5,6 +5,10 @@ that is the night's own alert, so one sweep captures the night exactly. Once a l
 ingested, objects seen again show the later alert instead, and the night can only be rebuilt with a much
 slower light-curve pass. Nights that were missed are therefore listed in missing.json, not fetched here.
 
+A night is captured only once Fink's statistics list it; before that the telescope may still be observing.
+If the capture holds fewer than COMPLETE of the objects Fink counts, it is captured again on later runs while
+it is still the newest night (at most MAX_TRIES captures in all), and the fuller capture is kept.
+
 Usage: python pipeline/daily.py --raw <folder for raw tables> [--site <site-data folder>] [--keep-raw N] [--night YYYYMMDD]
 Only the newest N raw nights are kept (default 7); published nights are listed in <site>/data/nights.json.
 """
@@ -13,6 +17,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fink_night as fn
 
 FIRST_NIGHT = '20261115'      # first night captured by this pipeline
+COMPLETE = 0.98               # complete captures reach 0.995 or more of Fink's object count
+MAX_TRIES = 4                 # captures per night, so a night that stays short does not cost a sweep on every run
 
 def utcnow():
     return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
@@ -26,6 +32,15 @@ def fink_nights():
         except Exception as ex:
             print('statistics failed for', month, ex, flush=True)
     return out
+
+def raw_stats(raw, night):
+    p = os.path.join(raw, f'raw_{night}.stats.json')
+    return json.load(open(p)) if os.path.exists(p) else {}
+
+def is_short(st, fink_row):
+    """True if a stored capture (its stats) misses too many of the objects Fink counts for the night now."""
+    total = int((fink_row or {}).get('f:objects', 0) or 0)
+    return bool(total) and bool(st) and st.get('objects', 0) < COMPLETE * total
 
 def prune_raw(raw, keep, log=print):
     """Keep only the newest `keep` nights of raw and cross-match tables (the raw branch is not an archive; Fink is)."""
@@ -47,34 +62,46 @@ def main():
     unbuilt = sorted(n for n in have if a.site and n > max(built, default=''))
     have |= built
     stats = fink_nights()
-    today = utcnow().strftime('%Y%m%d')
     newest = max(stats) if stats else None
-    # Prefer the newest night Fink lists that is not stored yet (it may have been ingested after yesterday's runs);
-    # otherwise try today's date, which Fink's statistics may not list yet.
-    night = a.night or (newest if newest and newest not in have and newest >= FIRST_NIGHT else today)
+    night = a.night or (newest if newest and newest >= FIRST_NIGHT else None)
     log = lambda *x: print(*x, flush=True)
-    log('Fink nights known:', len(stats), '| newest in statistics:', max(stats) if stats else None, '| already captured:', sorted(have)[-3:])
-    if night in have:
+    log('Fink nights known:', len(stats), '| newest in statistics:', newest, '| already captured:', sorted(have)[-3:])
+    old = raw_stats(a.raw, night) if night else {}
+    again = is_short(old, stats.get(night)) and old.get('tries', 1) < MAX_TRIES
+    if night is None:
+        log('Fink lists no night to capture; nothing captured')
+    elif night in have and not again:
         log(night, 'already captured')
+        if is_short(old, stats.get(night)):
+            log(night, ': still short after', old.get('tries', 1), 'captures; keeping', old['objects'], 'objects')
     else:
         newer = [n for n in stats if n > night]
         if newer:
-            log(night, 'is no longer the newest night (newer:', newer, '), so the fast capture would be wrong; listing it as missing')
+            log(night, 'is no longer the newest night (newer:', newer, '), so the fast capture would be wrong')
         else:
-            df, st = fn.collect_night(night, log=log)
-            fs = stats.get(night) or fn.fink_night_stats(night) or {}
+            if again:
+                log(night, ': only', old['objects'], 'of', stats[night]['f:objects'], 'objects so far; capturing again')
+            try:
+                df, st = fn.collect_night(night, log=log)
+            except Exception as ex:
+                if not again: raise
+                log(night, ': repeat capture failed, keeping the earlier one:', repr(ex)); df, st = None, dict(objects=0, objects_with_later_alert=0)
+            fs = stats.get(night) or {}
             st['fink_objects'] = int(fs.get('f:objects', 0) or 0); st['fink_alerts'] = int(fs.get('f:alerts', 0) or 0)
             st['fink_sso'] = int(fs.get('f:is_sso', 0) or 0); st['fink_visits'] = int(fs.get('f:visits', 0) or 0)
             st['coverage_vs_fink_objects'] = round(st['objects'] / st['fink_objects'], 4) if st['fink_objects'] else None
             st['captured_utc'] = utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+            st['tries'] = old.get('tries', 1) + 1 if again else 1
             log(json.dumps(st))
-            if st['objects'] == 0:
-                log(night, ': no alerts found (no observing, or data not in Fink yet); nothing saved')
-            elif st['objects_with_later_alert'] > 0.02 * st['objects']:
-                log(night, ': a later night is already mixed in; not saved as a clean night')
+            if st['objects_with_later_alert'] > 0.02 * st['objects'] or st['objects'] <= (old.get('objects', 0) if again else 0):
+                log(night, ': nothing saved (no alerts, a later night already mixed in, or no fuller than the earlier capture)')
+                if again:
+                    old['tries'] = st['tries']; json.dump(old, open(os.path.join(a.raw, f'raw_{night}.stats.json'), 'w'))
             else:
                 df[df['in_night']].drop(columns=['in_night']).to_parquet(os.path.join(a.raw, f'raw_{night}.parquet'))
                 json.dump(st, open(os.path.join(a.raw, f'raw_{night}.stats.json'), 'w'))
+                for f in (f'xm_{night}.parquet', f'xm_{night}.stats.json'):   # cross-matches of the earlier, shorter capture
+                    if os.path.exists(os.path.join(a.raw, f)): os.remove(os.path.join(a.raw, f))
                 have.add(night); log('saved', night, st['objects'], 'objects')
                 unbuilt.append(night)
     if a.site and unbuilt:
@@ -87,7 +114,8 @@ def main():
             log('BUILD FAILED for', night, ':', repr(ex))
             raise
     prune_raw(a.raw, a.keep_raw, log)
-    missing = sorted(n for n in stats if n >= FIRST_NIGHT and n not in have and n != today)
+    if not stats: return            # Fink's statistics did not answer: leave missing.json as it was
+    missing = sorted(n for n in stats if n >= FIRST_NIGHT and n not in have)
     json.dump({'missing_nights': missing, 'checked_utc': utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}, open(os.path.join(a.raw, 'missing.json'), 'w'))
     log('nights in Fink since', FIRST_NIGHT, 'not captured:', missing)
 
