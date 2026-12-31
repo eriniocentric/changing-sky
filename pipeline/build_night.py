@@ -142,6 +142,7 @@ def rnd(v, k):
         return None
 
 def trim(row):
+    row = [None if isinstance(v, float) and v != v else v for v in row]   # pandas 3 stores missing text as NaN, which JSON rejects
     while row and row[-1] is None: row.pop()
     return row
 
@@ -156,6 +157,8 @@ def build(night, rawdir, sitedir, log=print, extra_rows=None, extra_stats=None):
     else:
         pos = raw[['oid', 'r:ra', 'r:dec']].rename(columns={'r:ra': 'ra', 'r:dec': 'dec'})
         s, oks = xmatch.simbad(pos, log=log); g, okg = xmatch.gaia(pos, log=log)
+        # a service that is down returns an empty table without an 'oid' column; build without its matches
+        g, s = [x if 'oid' in x else pd.DataFrame({'oid': pd.Series(dtype='int64')}) for x in (g, s)]
         xm = pos[['oid']].merge(g, on='oid', how='left').merge(s, on='oid', how='left'); xm.to_parquet(xp)
         xst = {'gaia_complete': bool(okg), 'simbad_complete': bool(oks), 'gaia_matches': int(len(g)), 'simbad_matches': int(len(s))}
         json.dump(xst, open(xs, 'w'))

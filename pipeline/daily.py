@@ -40,8 +40,12 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--raw', required=True); ap.add_argument('--site'); ap.add_argument('--night'); ap.add_argument('--keep-raw', type=int, default=7)
     a = ap.parse_args(); os.makedirs(a.raw, exist_ok=True)
     have = {f[4:12] for f in os.listdir(a.raw) if f.startswith('raw_') and f.endswith('.parquet')}
+    built = set()
     if a.site and os.path.exists(os.path.join(a.site, 'data', 'nights.json')):
-        have |= {n['night'] for n in json.load(open(os.path.join(a.site, 'data', 'nights.json'))).get('nights', [])}
+        built = {n['night'] for n in json.load(open(os.path.join(a.site, 'data', 'nights.json'))).get('nights', [])}
+    # Captured but never built (an earlier build failed): these are retried below, not treated as done.
+    unbuilt = sorted(n for n in have if a.site and n > max(built, default=''))
+    have |= built
     stats = fink_nights()
     today = utcnow().strftime('%Y%m%d')
     newest = max(stats) if stats else None
@@ -51,7 +55,7 @@ def main():
     log = lambda *x: print(*x, flush=True)
     log('Fink nights known:', len(stats), '| newest in statistics:', max(stats) if stats else None, '| already captured:', sorted(have)[-3:])
     if night in have:
-        log(night, 'already captured; nothing to do')
+        log(night, 'already captured')
     else:
         newer = [n for n in stats if n > night]
         if newer:
@@ -72,14 +76,16 @@ def main():
                 df[df['in_night']].drop(columns=['in_night']).to_parquet(os.path.join(a.raw, f'raw_{night}.parquet'))
                 json.dump(st, open(os.path.join(a.raw, f'raw_{night}.stats.json'), 'w'))
                 have.add(night); log('saved', night, st['objects'], 'objects')
-                if a.site:
-                    import build_night
-                    try:
-                        e = build_night.build(night, a.raw, a.site, log=log)
-                        log('built', night, e['n'], 'alerts in', e['tiles'], 'tiles; cross-match complete:', e['xm'])
-                    except Exception as ex:
-                        log('BUILD FAILED for', night, ':', repr(ex))
-                        raise
+                unbuilt.append(night)
+    if a.site and unbuilt:
+        import build_night
+        night = max(unbuilt)
+        try:
+            e = build_night.build(night, a.raw, a.site, log=log)
+            log('built', night, e['n'], 'alerts in', e['tiles'], 'tiles; cross-match complete:', e['xm'])
+        except Exception as ex:
+            log('BUILD FAILED for', night, ':', repr(ex))
+            raise
     prune_raw(a.raw, a.keep_raw, log)
     missing = sorted(n for n in stats if n >= FIRST_NIGHT and n not in have and n != today)
     json.dump({'missing_nights': missing, 'checked_utc': utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}, open(os.path.join(a.raw, 'missing.json'), 'w'))
